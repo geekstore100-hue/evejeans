@@ -374,7 +374,7 @@ export async function aprobarInventario({ inv, cuadre, muebles, usuario, alAvanz
         tipo: r.dif > 0 ? 'entrada' : 'salida',
         cantidad: Math.abs(r.dif),
         categoria: 'Inventario general',
-        detalle: `Inventario del ${inv.fecha}: sistema ${r.sistema}, contado ${r.contado}`,
+        detalle: `Inventario del ${inv.fecha}: sistema ${r.sistema}, contado ${r.contado}${textoCruce(r.id, inv.cruces, cuadre.nombres)}`,
         anulada: false,
         inventarioId: inv.id,
         creadoEn: serverTimestamp(),
@@ -403,6 +403,7 @@ export async function aprobarInventario({ inv, cuadre, muebles, usuario, alAvanz
       plataFaltan: cuadre.plataFaltan,
       plataSobran: cuadre.plataSobran,
       referenciasAjustadas: conDif.length,
+      cruzadas: (inv.cruces || []).reduce((s, x) => s + (x.cant || 0), 0),
     },
     porReferencia,
   });
@@ -447,4 +448,148 @@ export function descargarExcelInventario({ inv, cuadre }) {
   XLSX.utils.book_append_sheet(libro, XLSX.utils.json_to_sheet(hoja1), 'Por referencia');
   XLSX.utils.book_append_sheet(libro, XLSX.utils.json_to_sheet(hoja2), 'Por espacio');
   XLSX.writeFile(libro, `inventario-general-${inv.fecha}.xlsx`);
+}
+
+// ---------- Prendas cruzadas y notas ----------
+// Un "cruce" es cuando en una referencia sobran y en otra faltan las mismas
+// prendas — casi siempre porque se vendió (o se recibió) una con el nombre de
+// la otra. El stock igual se ajusta a lo contado en las dos; marcarlo solo deja
+// constancia de que no es una pérdida, y lo que de verdad cuesta es la
+// diferencia de costo entre las dos.
+// cruces: [{ falta: itemId, sobra: itemId, cant }]
+export function calcularCruces(filas, cruces) {
+  const porId = {};
+  filas.forEach((r) => {
+    porId[r.id] = r;
+  });
+  const cruzado = {};
+  const lista = (cruces || [])
+    .filter((x) => porId[x.falta] && porId[x.sobra] && x.cant > 0)
+    .map((x) => {
+      const f = porId[x.falta];
+      const s = porId[x.sobra];
+      cruzado[x.falta] = (cruzado[x.falta] || 0) + x.cant;
+      cruzado[x.sobra] = (cruzado[x.sobra] || 0) + x.cant;
+      return { ...x, nombreFalta: f.nombre, nombreSobra: s.nombre, plata: (s.costo - f.costo) * x.cant };
+    });
+  let faltanReales = 0,
+    sobranReales = 0,
+    plataFaltanReales = 0,
+    plataSobranReales = 0;
+  filas.forEach((r) => {
+    const libres = Math.max(0, Math.abs(r.dif) - (cruzado[r.id] || 0));
+    if (r.dif < 0) {
+      faltanReales += libres;
+      plataFaltanReales += libres * r.costo;
+    }
+    if (r.dif > 0) {
+      sobranReales += libres;
+      plataSobranReales += libres * r.costo;
+    }
+  });
+  return {
+    lista,
+    cruzado,
+    prendasCruzadas: lista.reduce((s, x) => s + x.cant, 0),
+    plataCruces: lista.reduce((s, x) => s + x.plata, 0),
+    faltanReales,
+    sobranReales,
+    plataFaltanReales,
+    plataSobranReales,
+  };
+}
+
+function textoCruce(id, cruces, nombres) {
+  const x = (cruces || []).filter((c) => c.falta === id || c.sobra === id);
+  if (!x.length) return '';
+  return ' · cruce con ' + x.map((c) => (nombres[c.falta === id ? c.sobra : c.falta] || '?') + ' ×' + c.cant).join(', ');
+}
+
+// Se puede anotar mientras está abierto y también después de aprobado (solo
+// estos dos campos: el stock ya quedó ajustado y no se toca).
+export async function guardarCrucesYNotas(invId, { cruces, notas }) {
+  const cambios = {};
+  if (cruces !== undefined) cambios.cruces = cruces;
+  if (notas !== undefined) cambios.notas = notas;
+  await guardarSinBloquear(updateDoc(doc(db, 'inventariosGenerales', invId), cambios), {
+    contexto: 'cruces y notas del inventario',
+  });
+}
+
+// Filas por referencia, del cuadre en vivo o de lo que quedó guardado al aprobar.
+export function filasDeInventario(inv, cuadre) {
+  if (cuadre) return cuadre.porRef;
+  return Object.entries(inv.porReferencia || {})
+    .map(([id, r]) => ({ id, ...r, plata: (r.dif || 0) * (r.costo || 0) }))
+    .sort((a, b) => Math.abs(b.dif) - Math.abs(a.dif) || a.nombre.localeCompare(b.nombre));
+}
+
+// ---------- Acta para imprimir y firmar (impresora de 80 mm) ----------
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+}
+function fmtPesos(n) {
+  const v = Math.round(n || 0);
+  return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('es-CO');
+}
+export function imprimirActaInventario({ inv, filas, firmas }) {
+  const area = document.getElementById('print-area');
+  if (!area) return;
+  const cr = calcularCruces(filas, inv.cruces);
+  const aprobado = inv.estado === 'aprobado';
+  const total = filas.reduce((s, r) => s + (r.contado || 0), 0);
+  const sistema = filas.reduce((s, r) => s + (r.sistema || 0), 0);
+  const conDif = filas.filter((r) => r.dif !== 0);
+  const lineas = filas
+    .map((r) => {
+      const d = r.dif === 0 ? 'ok' : (r.dif > 0 ? '+' : '') + r.dif;
+      return `<div class="pt-line"><span>${esc(r.nombre)}</span><span>${r.sistema} · ${r.contado} · <b>${d}</b></span></div>`;
+    })
+    .join('');
+  const cruces = cr.lista
+    .map(
+      (x) =>
+        `<div class="pt-line"><span>${esc(x.nombreSobra)} ↔ ${esc(x.nombreFalta)} ×${x.cant}</span><span>${fmtPesos(x.plata)}</span></div>`
+    )
+    .join('');
+  const firmasHTML = firmas
+    .map(
+      (n) => `<div style="margin-top:30px;border-top:1px solid #000;padding-top:3px">
+        <div class="pt-center pt-small">${esc(n)}</div></div>`
+    )
+    .join('');
+  area.className = 'cierre-print';
+  area.innerHTML = `
+    <div class="pt-center pt-big">ACTA DE INVENTARIO GENERAL</div>
+    <div class="pt-center pt-small">Eve Jeans</div>
+    ${aprobado ? '' : '<div class="pt-center"><b>BORRADOR — TODAVÍA NO APROBADO</b></div>'}
+    <div class="pt-rule"></div>
+    <div class="pt-line"><span>Empezó</span><span>${esc(inv.fecha)} ${esc(inv.hora)}</span></div>
+    ${aprobado ? `<div class="pt-line"><span>Aprobó</span><span>${esc(inv.aprobadoPor)} · ${esc(inv.aprobadoFecha)} ${esc(inv.aprobadoHora)}</span></div>` : ''}
+    <div class="pt-line"><span>Prendas contadas</span><span><b>${total}</b></span></div>
+    <div class="pt-line"><span>Según el sistema</span><span>${sistema}</span></div>
+    <div class="pt-rule"></div>
+    <div class="pt-line pt-small"><span><b>REFERENCIA</b></span><span><b>SISTEMA · CONTADO · DIF.</b></span></div>
+    ${lineas || '<div class="pt-small">Sin referencias.</div>'}
+    <div class="pt-rule"></div>
+    ${
+      cr.lista.length
+        ? `<div class="pt-small"><b>PRENDAS CRUZADAS (sobra ↔ falta)</b></div>${cruces}
+           <div class="pt-small">No son pérdida: lo que cuesta es la diferencia de costo.</div>
+           <div class="pt-rule"></div>`
+        : ''
+    }
+    <div class="pt-line"><span>Faltan${cr.lista.length ? ' (sin cruces)' : ''}</span><span>${cr.faltanReales} · ${fmtPesos(-cr.plataFaltanReales)}</span></div>
+    <div class="pt-line"><span>Sobran${cr.lista.length ? ' (sin cruces)' : ''}</span><span>${cr.sobranReales} · ${fmtPesos(cr.plataSobranReales)}</span></div>
+    ${cr.lista.length ? `<div class="pt-line"><span>Cruces</span><span>${cr.prendasCruzadas} · ${fmtPesos(cr.plataCruces)}</span></div>` : ''}
+    <div class="pt-line pt-total"><span>NETO A COSTO</span><span>${fmtPesos(filas.reduce((s, r) => s + (r.plata || 0), 0))}</span></div>
+    <div class="pt-small">${conDif.length} referencia${conDif.length === 1 ? '' : 's'} con diferencia${aprobado ? ', ya ajustadas en el sistema' : ''}.</div>
+    ${inv.notas ? `<div class="pt-rule"></div><div class="pt-small"><b>OBSERVACIONES</b></div><div class="pt-small">${esc(inv.notas).replace(/\n/g, '<br>')}</div>` : ''}
+    <div class="pt-rule"></div>
+    <div class="pt-small" style="margin-top:4px">
+      Declaramos que participamos en este inventario y que estamos de acuerdo con el resultado.
+    </div>
+    ${firmasHTML}
+    <div class="pt-center pt-small" style="margin-top:10px">.</div>`;
+  window.print();
 }

@@ -22,9 +22,17 @@ import {
   calcularCuadre,
   aprobarInventario,
   descargarExcelInventario,
+  calcularCruces,
+  guardarCrucesYNotas,
+  filasDeInventario,
+  imprimirActaInventario,
 } from '../lib/inventarioGeneral';
+import { USUARIOS_BASE } from '../lib/usuarios';
 import { usarAtras } from '../lib/atras';
 import DibujoMueble from '../components/DibujoMueble';
+
+// Quienes firman el acta: Nelson y las vendedoras.
+const FIRMAS = USUARIOS_BASE.filter((u) => u.id !== 'fausto').map((u) => u.nombreDefault);
 
 function pesos(n) {
   const v = Math.round(n || 0);
@@ -155,7 +163,9 @@ export default function InventarioGeneral({ usuario }) {
 function Inicio({ usuario, muebles, items, inventarios, onArmar }) {
   const [trabajando, setTrabajando] = useState(false);
   const [msg, setMsg] = useState('');
+  const [verId, setVerId] = useState(null);
   const anteriores = inventarios.filter((x) => x.estado === 'aprobado');
+  const viendo = anteriores.find((x) => x.id === verId) || null;
 
   async function empezar() {
     const ok = window.confirm(
@@ -249,9 +259,14 @@ function Inicio({ usuario, muebles, items, inventarios, onArmar }) {
                     </td>
                     <td>{inv.aprobadoPor || '—'}</td>
                     <td>
-                      <button className="btn ghost sm" onClick={() => excel(inv)}>
-                        Excel
-                      </button>
+                      <div className="ig-acciones" style={{ justifyContent: 'flex-end' }}>
+                        <button className="btn ghost sm" onClick={() => setVerId(verId === inv.id ? null : inv.id)}>
+                          {verId === inv.id ? 'Cerrar' : 'Ver e imprimir'}
+                        </button>
+                        <button className="btn ghost sm" onClick={() => excel(inv)}>
+                          Excel
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -260,6 +275,8 @@ function Inicio({ usuario, muebles, items, inventarios, onArmar }) {
           </div>
         </div>
       )}
+
+      {viendo && <InventarioAprobado inv={viendo} onCerrar={() => setVerId(null)} />}
     </>
   );
 }
@@ -973,6 +990,8 @@ function Cuadre({ inv, muebles, cuadre, usuario, onContar }) {
         </div>
       </div>
 
+      {c.todoCuadra && <CrucesYNotas inv={inv} filas={c.porRef} />}
+
       <div className="card" style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
         <div style={{ maxWidth: 640 }}>
           <div style={{ fontWeight: 800, fontSize: 16 }}>
@@ -997,6 +1016,9 @@ function Cuadre({ inv, muebles, cuadre, usuario, onContar }) {
           <button className="btn ghost sm" onClick={() => descargarExcelInventario({ inv, cuadre: c })}>
             Descargar Excel
           </button>
+          <button className="btn ghost sm" onClick={() => imprimirActaInventario({ inv, filas: c.porRef, firmas: FIRMAS })}>
+            Imprimir acta
+          </button>
           {!confirmando && !aprobando && (
             <button className="btn ghost sm" style={{ color: 'var(--danger)' }} onClick={cancelar}>
               Cancelar inventario
@@ -1016,6 +1038,189 @@ function Cuadre({ inv, muebles, cuadre, usuario, onContar }) {
           </button>
         </div>
       </div>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Prendas cruzadas: en una referencia sobran y en otra faltan las mismas
+// prendas (casi siempre se vendió una con el nombre de la otra). El stock
+// igual queda como se contó; esto solo deja constancia en el acta.
+function CrucesYNotas({ inv, filas }) {
+  const cr = calcularCruces(filas, inv.cruces);
+  const libres = (r) => Math.abs(r.dif) - (cr.cruzado[r.id] || 0);
+  const faltan = filas.filter((r) => r.dif < 0 && libres(r) > 0);
+  const sobran = filas.filter((r) => r.dif > 0 && libres(r) > 0);
+  const [falta, setFalta] = useState('');
+  const [sobra, setSobra] = useState('');
+  const [cant, setCant] = useState(1);
+  const [notas, setNotas] = useState(inv.notas || '');
+  const [msg, setMsg] = useState('');
+
+  useEffect(() => {
+    setNotas(inv.notas || '');
+  }, [inv.id, inv.notas]);
+
+  const rf = filas.find((r) => r.id === falta);
+  const rs = filas.find((r) => r.id === sobra);
+  const maximo = rf && rs ? Math.min(libres(rf), libres(rs)) : 0;
+  useEffect(() => {
+    if (maximo) setCant(maximo);
+  }, [falta, sobra]);
+
+  function guardar(cambios) {
+    setMsg('');
+    guardarCrucesYNotas(inv.id, cambios).catch((e) => setMsg(errorTexto(e)));
+  }
+  function marcar() {
+    if (!rf || !rs || cant < 1 || cant > maximo) return;
+    guardar({ cruces: [...(inv.cruces || []), { falta, sobra, cant }] });
+    setFalta('');
+    setSobra('');
+  }
+  function quitar(k) {
+    guardar({ cruces: (inv.cruces || []).filter((_, i) => i !== k) });
+  }
+
+  return (
+    <div className="card ig-panel">
+      <h2 style={{ margin: 0 }}>Prendas cruzadas y observaciones</h2>
+      <div className="hint" style={{ marginTop: 0 }}>
+        Si en una referencia sobran y en otra faltan las mismas prendas, casi siempre es que se vendió una con el nombre
+        de la otra. El stock igual queda como se contó en las dos; marcarlo como cruce deja constancia en el acta de que
+        no es una pérdida, y lo que de verdad cuesta es la diferencia de costo.
+      </div>
+
+      {cr.lista.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {cr.lista.map((x, k) => (
+            <div key={k} className="ig-esp" style={{ background: 'var(--cian-suave)', color: 'var(--cian-fuerte)' }}>
+              <span style={{ flex: 1 }}>
+                <b>{x.nombreSobra}</b> (sobran) ↔ <b>{x.nombreFalta}</b> (faltan) · {plural(x.cant, 'prenda', 'prendas')}
+              </span>
+              <span>diferencia de costo {pesos(x.plata)}</span>
+              <button className="ig-linea-x" onClick={() => quitar(k)} aria-label="Quitar cruce">
+                ×
+              </button>
+            </div>
+          ))}
+          <div className="hint" style={{ marginTop: 0 }}>
+            Sin contar los cruces: faltan {plural(cr.faltanReales, 'prenda', 'prendas')} ({pesos(-cr.plataFaltanReales)}) y
+            sobran {plural(cr.sobranReales, 'prenda', 'prendas')} ({pesos(cr.plataSobranReales)}).
+          </div>
+        </div>
+      )}
+
+      {faltan.length > 0 && sobran.length > 0 ? (
+        <div className="ig-acciones" style={{ alignItems: 'flex-end' }}>
+          <label className="field" style={{ marginBottom: 0, minWidth: 170 }}>
+            <span className="ig-label">Sobran de</span>
+            <select value={sobra} onChange={(e) => setSobra(e.target.value)}>
+              <option value="">Elige…</option>
+              {sobran.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.nombre} (+{libres(r)})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field" style={{ marginBottom: 0, minWidth: 170 }}>
+            <span className="ig-label">Faltan de</span>
+            <select value={falta} onChange={(e) => setFalta(e.target.value)}>
+              <option value="">Elige…</option>
+              {faltan.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.nombre} (−{libres(r)})
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="ig-stepper" style={{ flex: '0 0 auto' }}>
+            <span className="ig-label">Prendas</span>
+            <div className="ig-stepper-fila">
+              <button onClick={() => setCant(Math.max(1, cant - 1))} aria-label="Una menos">−</button>
+              <b style={{ minWidth: 30 }}>{cant}</b>
+              <button onClick={() => setCant(Math.min(maximo || 1, cant + 1))} aria-label="Una más">+</button>
+            </div>
+          </div>
+          <button className="btn sm" onClick={marcar} disabled={!rf || !rs}>
+            Marcar como cruce
+          </button>
+        </div>
+      ) : (
+        cr.lista.length === 0 && <div className="hint" style={{ marginTop: 0 }}>No hay referencias que sobren y falten a la vez.</div>
+      )}
+
+      <label className="field" style={{ marginBottom: 0 }}>
+        <span className="ig-label">Observaciones (salen en el acta)</span>
+        <textarea
+          rows={3}
+          value={notas}
+          placeholder="Ej.: las 2 Sef que sobran son las 2 Bkm vendidas el sábado con la referencia equivocada."
+          onChange={(e) => setNotas(e.target.value)}
+          onBlur={() => notas !== (inv.notas || '') && guardar({ notas })}
+        />
+      </label>
+      {msg && <div className="msg bad">{msg}</div>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+function InventarioAprobado({ inv, onCerrar }) {
+  const filas = filasDeInventario(inv);
+  const conDif = filas.filter((r) => r.dif !== 0);
+  return (
+    <>
+      <div className="card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'baseline' }}>
+          <h2 style={{ margin: 0 }}>Inventario del {inv.fecha}</h2>
+          <span className="hint" style={{ margin: 0 }}>
+            Aprobó {inv.aprobadoPor} · {inv.aprobadoFecha} {inv.aprobadoHora}
+          </span>
+        </div>
+        <div className="ig-tabla-scroll" style={{ marginTop: 10 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Referencia</th>
+                <th className="num">Sistema</th>
+                <th className="num">Contado</th>
+                <th className="num">Diferencia</th>
+                <th className="num">A costo</th>
+              </tr>
+            </thead>
+            <tbody>
+              {conDif.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="dim">Todo coincidió con el sistema.</td>
+                </tr>
+              )}
+              {conDif.map((r) => (
+                <tr key={r.id}>
+                  <td style={{ fontWeight: 800 }}>{r.nombre}</td>
+                  <td className="num">{r.sistema}</td>
+                  <td className="num">{r.contado}</td>
+                  <td className="num">
+                    <span className={`ig-estado ${r.dif < 0 ? 'mal' : 'cian'}`}>{r.dif > 0 ? `+${r.dif}` : `−${-r.dif}`}</span>
+                  </td>
+                  <td className="num">{pesos(r.plata)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="hint">Solo salen las referencias con diferencia; en el acta impresa salen todas.</div>
+        <div className="ig-acciones" style={{ marginTop: 10 }}>
+          <button className="btn" onClick={() => imprimirActaInventario({ inv, filas, firmas: FIRMAS })}>
+            Imprimir acta para firmar
+          </button>
+          <button className="btn ghost" onClick={onCerrar}>
+            Cerrar
+          </button>
+        </div>
+      </div>
+      <CrucesYNotas inv={inv} filas={filas} />
     </>
   );
 }
